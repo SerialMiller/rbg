@@ -28,7 +28,7 @@ def main():
 
 
 @main.command()
-@click.argument("notebook", type=click.Path(exists=True))
+@click.argument("source", type=click.Path(exists=True))
 @click.option(
     "--data", "-d",
     multiple=True,
@@ -53,19 +53,34 @@ def main():
     default=True,
     help="Open the report in a browser after generation.",
 )
+@click.option(
+    "--schema",
+    "schema_path",
+    type=click.Path(exists=True),
+    default=None,
+    help="JSON file declaring already-log-transformed columns and binary indicators.",
+)
+@click.option(
+    "--min-score",
+    type=int,
+    default=0,
+    help="Exit non-zero if the audit score falls below this value (for CI gating).",
+)
 def audit(
-    notebook: str,
+    source: str,
     data: tuple[str, ...],
     output: str | None,
     take_screenshot: bool,
     open_browser: bool,
+    schema_path: str | None,
+    min_score: int,
 ):
-    """Run a three-layer audit on a Jupyter notebook.
+    """Run a three-layer audit on a Jupyter notebook or a Python script.
 
     \b
     Examples:
       rbg audit analysis.ipynb
-      rbg audit analysis.ipynb -d data.csv
+      rbg audit pipeline.py -d data.csv
       rbg audit analysis.ipynb -d data.csv --screenshot
       rbg audit analysis.ipynb -d data.csv -d controls.csv -o report.html
     """
@@ -73,7 +88,14 @@ def audit(
 
     data_paths = list(data) if data else None
 
-    click.echo(f"  Notebook:  {Path(notebook).name}")
+    schema = None
+    if schema_path:
+        import json
+
+        schema = json.loads(Path(schema_path).read_text())
+
+    kind = "Script" if Path(source).suffix.lower() == ".py" else "Notebook"
+    click.echo(f"  {kind + ':':10} {Path(source).name}")
     if data_paths:
         for dp in data_paths:
             click.echo(f"  Dataset:   {Path(dp).name}")
@@ -88,9 +110,10 @@ def audit(
         empty_char=" ",
     ) as bar:
         result = run_audit(
-            notebook_path=notebook,
+            notebook_path=source,
             data_paths=data_paths,
             output_path=output,
+            schema=schema,
         )
         bar.update(3)
 
@@ -139,6 +162,15 @@ def audit(
         import webbrowser
         webbrowser.open(f"file://{Path(report_path).resolve()}")
 
+    # Exit non-zero when the score is below the threshold, so `rbg audit` can
+    # gate a CI job directly without a wrapper script parsing its output.
+    if score < min_score:
+        click.echo(
+            f"  Score {score} is below the --min-score threshold of {min_score}.",
+            err=True,
+        )
+        raise SystemExit(1)
+
 
 def _capture_screenshot(html_path: str, png_path: str) -> None:
     """Capture a full-page screenshot of an HTML report using Playwright."""
@@ -159,15 +191,18 @@ def _capture_screenshot(html_path: str, png_path: str) -> None:
 @click.argument("directory", type=click.Path(exists=True), default=".")
 @click.option("--output", "-o", type=click.Path(), default="batch_audit.html")
 def batch(directory: str, output: str):
-    """Audit all notebooks in a directory."""
+    """Audit every notebook and script in a directory."""
     click.echo(BANNER)
 
-    notebooks = list(Path(directory).rglob("*.ipynb"))
+    notebooks = sorted(Path(directory).rglob("*.ipynb")) + sorted(
+        p for p in Path(directory).rglob("*.py")
+        if ".venv" not in p.parts and "__pycache__" not in p.parts
+    )
     if not notebooks:
-        click.echo("  No .ipynb files found.")
+        click.echo("  No .ipynb or .py files found.")
         return
 
-    click.echo(f"  Found {len(notebooks)} notebooks\n")
+    click.echo(f"  Found {len(notebooks)} auditable files\n")
 
     results = []
     for nb_path in notebooks:

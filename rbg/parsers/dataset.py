@@ -118,15 +118,26 @@ def _is_numeric_dtype(dtype) -> bool:
         return any(t in dtype_str for t in ("int", "float", "decimal"))
 
 
-def _detect_floor_values(series: pd.Series, threshold: float = 0.10) -> tuple[Optional[float], int]:
+def _detect_floor_values(
+    series: pd.Series, threshold: float = 0.10, min_unique: int = 5
+) -> tuple[Optional[float], int]:
     """Detect if a column has floor/ceiling substitution.
 
     Returns (floor_value, count) if >threshold fraction share the min value.
+
+    Only continuous measures are considered. A limit-of-detection substitution
+    is a property of an assay, so it cannot apply to a binary indicator or a
+    small ordinal: zero is a legitimate level of ``sex`` or ``diabetes``, not a
+    censored measurement. Without the ``min_unique`` guard every indicator
+    column in a clinical dataset is flagged, which is noise that buries the
+    real findings.
     """
     if series.isna().all():
         return None, 0
     clean = series.dropna()
     if len(clean) == 0:
+        return None, 0
+    if clean.nunique() < min_unique:
         return None, 0
     min_val = clean.min()
     count = (clean == min_val).sum()
@@ -208,11 +219,23 @@ INHERENTLY_POSITIVE = {
 }
 
 
-def _check_impossible_negatives(df: pd.DataFrame) -> list[tuple[str, int]]:
-    """Find columns that should be positive but contain negative values."""
+def _check_impossible_negatives(
+    df: pd.DataFrame, already_log: frozenset[str] = frozenset()
+) -> list[tuple[str, int]]:
+    """Find columns that should be positive but contain negative values.
+
+    ``already_log`` names columns the caller has declared to be on a log scale.
+    A log-scale concentration is negative whenever the raw value is below 1, so
+    flagging it is a false positive — and worse, it invites someone to "fix" the
+    data by clipping values that were never wrong. Naming alone cannot settle
+    this: a column called ``crp`` holding ln(mg/L) looks identical to one
+    holding mg/L until a human declares which it is.
+    """
     results = []
     for col in df.columns:
         if not _is_numeric_dtype(df[col].dtype):
+            continue
+        if col in already_log:
             continue
         col_lower = col.lower().replace(".", "").replace("_", "").replace("-", "")
         # Skip log-transformed columns
@@ -231,10 +254,30 @@ def _check_impossible_negatives(df: pd.DataFrame) -> list[tuple[str, int]]:
     return results
 
 
-def profile_dataset(path: str | Path) -> DatasetProfile:
-    """Profile a CSV dataset for audit."""
+def profile_dataset(path: str | Path, schema: Optional[dict] = None) -> DatasetProfile:
+    """Profile a CSV dataset for audit.
+
+    Args:
+        path: CSV file to profile.
+        schema: Optional domain context, as loaded from a ``--schema`` JSON
+            file. Recognised keys:
+
+            ``already_log_transformed``
+                Column names on a natural-log scale, exempt from the
+                impossible-negative check.
+            ``binary_indicators``
+                Column names that are 0/1 indicators, exempt from
+                floor/limit-of-detection detection.
+
+            Supplying this is how domain knowledge enters the audit
+            explicitly and under version control, rather than being
+            rediscovered and re-argued on every run.
+    """
     path = Path(path)
     df = pd.read_csv(path)
+    schema = schema or {}
+    already_log = frozenset(schema.get("already_log_transformed", []))
+    binary_cols = frozenset(schema.get("binary_indicators", []))
 
     columns = []
     for col in df.columns:
@@ -261,7 +304,11 @@ def profile_dataset(path: str | Path) -> DatasetProfile:
                     profile.median = float(clean.median())
                     profile.has_negative = bool((clean < 0).any())
                     profile.n_negative = int((clean < 0).sum())
-                    profile.suspected_floor, profile.n_at_floor = _detect_floor_values(clean)
+                    if col not in binary_cols:
+                        (
+                            profile.suspected_floor,
+                            profile.n_at_floor,
+                        ) = _detect_floor_values(clean)
                 except Exception:
                     pass
 
@@ -271,7 +318,7 @@ def profile_dataset(path: str | Path) -> DatasetProfile:
     group_col = _detect_group_column(df)
     target_col = _detect_target_column(df)
     raw_log_pairs = _detect_raw_log_pairs(list(df.columns))
-    impossible_negs = _check_impossible_negatives(df)
+    impossible_negs = _check_impossible_negatives(df, already_log=already_log)
 
     # Compute group missingness if group column found
     group_miss = []
