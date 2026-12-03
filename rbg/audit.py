@@ -8,6 +8,7 @@ from typing import Optional
 import pandas as pd
 
 from rbg.parsers.notebook import parse_notebook
+from rbg.parsers.script import parse_script
 from rbg.parsers.dataset import profile_dataset
 from rbg.checks.reproducibility import check_reproducibility
 from rbg.checks.statistics import check_statistics
@@ -19,23 +20,35 @@ def run_audit(
     notebook_path: str,
     data_paths: Optional[list[str]] = None,
     output_path: Optional[str] = None,
+    schema: Optional[dict] = None,
 ) -> dict:
-    """Run a full three-layer audit on a notebook and optional data files.
+    """Run a full three-layer audit on a notebook or script, plus optional data.
 
     Args:
-        notebook_path: Path to a .ipynb file
+        notebook_path: Path to a .ipynb notebook or a .py script
         data_paths: Optional list of CSV data file paths
         output_path: Where to write the HTML report (default: <notebook>.audit.html)
+        schema: Optional domain context declaring already-log-transformed
+            columns and binary indicators, so the data-quality layer does not
+            report findings the authors have already explained.
 
     Returns:
         dict with score, findings count, and output path
     """
     nb_path = Path(notebook_path)
     if not nb_path.exists():
-        raise FileNotFoundError(f"Notebook not found: {nb_path}")
+        raise FileNotFoundError(f"Source file not found: {nb_path}")
 
-    # Parse notebook
-    nb = parse_notebook(nb_path)
+    # Parse the source: .ipynb notebooks and .py scripts are both auditable.
+    suffix = nb_path.suffix.lower()
+    if suffix == ".ipynb":
+        nb = parse_notebook(nb_path)
+    elif suffix == ".py":
+        nb = parse_script(nb_path)
+    else:
+        raise ValueError(
+            f"Unsupported source type {suffix!r}: expected .ipynb or .py"
+        )
 
     # Layer 1: Reproducibility
     repro = check_reproducibility(nb)
@@ -48,7 +61,7 @@ def run_audit(
         for dp in data_paths:
             p = Path(dp)
             if p.suffix.lower() == ".csv" and p.exists():
-                dataset_profile = profile_dataset(p)
+                dataset_profile = profile_dataset(p, schema=schema)
                 df = pd.read_csv(p)
                 break
 

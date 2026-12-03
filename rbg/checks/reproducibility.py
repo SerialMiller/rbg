@@ -175,13 +175,18 @@ def _check_seeds(nb: Notebook) -> list[SeedFinding]:
                     has_seed = bool(
                         re.search(r"random_state\s*=", call_text)
                         or re.search(r"seed\s*=", call_text)
+                        # np.random.default_rng(seed) and Generator(PCG64(seed))
+                        # pass the seed positionally. This is the modern, correct
+                        # API, so penalising it would push authors back toward
+                        # the legacy global np.random state.
+                        or re.search(r"default_rng\s*\(\s*[^)\s]", call_text)
                     )
 
                     # Global numpy seed partially mitigates
                     if not has_seed and not (has_global_seed and func_name == "numpy.random (global)"):
                         findings.append(SeedFinding(
                             cell_index=cell.index,
-                            line_number=line_no,
+                            line_number=line_no + cell.line_offset,
                             code_line=stripped,
                             function_name=func_name,
                             severity=severity,
@@ -252,7 +257,12 @@ def _check_execution_order(nb: Notebook) -> list[ExecutionOrderFinding]:
 
 
 def _check_variable_overwrites(nb: Notebook) -> list[OverwriteFinding]:
-    """Detect variables assigned in multiple cells (state pollution risk)."""
+    """Detect variables assigned in multiple cells (state pollution risk).
+
+    For scripts, only module-level code is considered. Reassigning ``model``
+    inside two different functions is ordinary local scoping, not the kernel
+    state pollution this check exists to catch.
+    """
     # Track assignments: variable -> list of cell indices
     assignments: dict[str, list[int]] = {}
 
@@ -264,7 +274,11 @@ def _check_variable_overwrites(nb: Notebook) -> list[OverwriteFinding]:
         r"accuracy|score|cm|conf_matrix|results?)\s*="
     )
 
-    for cell in nb.code_cells:
+    cells = nb.code_cells
+    if nb.source_kind == "script":
+        cells = [c for c in cells if c.scope == "module"]
+
+    for cell in cells:
         for line in cell.source.split("\n"):
             stripped = line.strip()
             if stripped.startswith("#"):
@@ -290,10 +304,17 @@ def _check_variable_overwrites(nb: Notebook) -> list[OverwriteFinding]:
 
 
 def check_reproducibility(nb: Notebook) -> ReproducibilityReport:
-    """Run all Layer 1 checks."""
+    """Run all Layer 1 checks.
+
+    Execution-order checks apply to notebooks only. A script has no execution
+    counts and runs top to bottom by construction, which is the reason to move
+    an analysis out of a notebook in the first place; flagging it would invert
+    the incentive this tool is meant to create.
+    """
+    is_script = nb.source_kind == "script"
     return ReproducibilityReport(
         seed_findings=_check_seeds(nb),
         convergence_findings=_check_convergence(nb),
-        execution_findings=_check_execution_order(nb),
+        execution_findings=[] if is_script else _check_execution_order(nb),
         overwrite_findings=_check_variable_overwrites(nb),
     )

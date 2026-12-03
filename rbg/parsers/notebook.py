@@ -27,6 +27,12 @@ class Cell:
     source: str
     outputs: list[CellOutput] = field(default_factory=list)
     execution_count: Optional[int] = None
+    #: Line number of this cell's first line within its source file. Always 0
+    #: for notebooks; set by the script parser so findings cite real file lines.
+    line_offset: int = 0
+    #: "module" or "definition". Notebook cells are all module-scope; the
+    #: script parser distinguishes top-level code from function/class bodies.
+    scope: str = "module"
 
     @property
     def has_output(self) -> bool:
@@ -68,6 +74,9 @@ class Notebook:
     kernel: str
     language: str
     cells: list[Cell]
+    #: "notebook" or "script". Checks that only make sense for an executed
+    #: notebook are skipped for scripts.
+    source_kind: str = "notebook"
 
     @property
     def code_cells(self) -> list[Cell]:
